@@ -1,22 +1,14 @@
-import { reactive, ref, shallowRef } from 'vue'
+import { reactive, ref } from 'vue'
 import { useCovers } from './useCovers'
 
 /**
- * 全局封面渲染器
- * 隐藏 ModelViewer 常驻 App.vue（首次使用时挂载，之后复用同一 WebGL 上下文），
- * 因此「批量上传封面」「一键重建封面」都不会因路由切换而中断，
- * 且逐模型渲染不再重建组件/GL 上下文，速度显著提升。
+ * 全局封面渲染器（并行版）
+ * 常驻 POOL_SIZE 个隐藏 ModelViewer，各自持有独立 WebGL 上下文。
+ * 单模型封面（上传/刷新）固定用第 0 个；批量重建封面时多个查看器并行渲染，
+ * 加载/渲染/编码/保存互相重叠，避免逐个串行等待。
  */
+const POOL_SIZE = 3
 const mounted = ref(false)
-const buffer = shallowRef(null)
-const fileType = ref('')
-const auxFiles = ref([])
-const viewParams = ref(null)
-const viewerRef = ref(null)
-
-let pendingResolve = null
-let pendingReject = null
-let renderTimeout = null
 
 /** 一键重建封面进度（标题栏展示用） */
 const regen = reactive({
@@ -28,11 +20,28 @@ const regen = reactive({
   cancelled: false
 })
 
-/** 取消标记：在模型之间生效，当前正在渲染的模型会正常完成并保存 */
 let cancelRequested = false
 
 function cancelRegen() {
   if (regen.running) cancelRequested = true
+}
+
+function createViewer() {
+  return reactive({
+    buffer: null,
+    fileType: '',
+    auxFiles: [],
+    viewParams: null
+  })
+}
+
+// 数组本身是静态的（创建后不再增删），元素是 reactive 对象，模板绑定可直接响应
+const viewers = Array.from({ length: POOL_SIZE }, createViewer)
+const viewerInstances = new Array(POOL_SIZE).fill(null)
+const pendings = Array.from({ length: POOL_SIZE }, () => ({ resolve: null, reject: null, timer: null }))
+
+function setViewer(index, instance) {
+  viewerInstances[index] = instance || null
 }
 
 function base64ToUint8Array(base64) {
@@ -42,54 +51,61 @@ function base64ToUint8Array(base64) {
   return bytes
 }
 
-function settle() {
-  pendingResolve = null
-  pendingReject = null
-  if (renderTimeout) {
-    clearTimeout(renderTimeout)
-    renderTimeout = null
+function settle(index) {
+  const pending = pendings[index]
+  pending.resolve = null
+  pending.reject = null
+  if (pending.timer) {
+    clearTimeout(pending.timer)
+    pending.timer = null
   }
 }
 
-/** 渲染单个模型并截图（有 idle 动画时按 idle 姿态） */
-function renderModelForCover(base64, type, aux = [], params = null) {
+/** 在指定查看器上渲染并截图 */
+function renderOn(index, base64, type, aux = [], params = null) {
   return new Promise((resolve, reject) => {
-    // 串行使用；若上一个仍在挂起则直接失败它，避免超时泄漏
-    if (pendingReject) {
-      pendingReject(new Error('渲染被新任务取代'))
-      settle()
+    const pending = pendings[index]
+    if (pending.reject) {
+      pending.reject(new Error('渲染被新任务取代'))
+      settle(index)
     }
-    pendingResolve = resolve
-    pendingReject = reject
+    pending.resolve = resolve
+    pending.reject = reject
     mounted.value = true
+    const v = viewers[index]
     // buffer 引用每次必新 → 触发 ModelViewer 内部 watch 重新加载（不重建组件）
-    auxFiles.value = aux || []
-    viewParams.value = params || null
-    fileType.value = type
-    buffer.value = base64ToUint8Array(base64)
-    renderTimeout = setTimeout(() => {
-      if (pendingReject) {
-        pendingReject(new Error('模型渲染超时'))
-        settle()
+    v.auxFiles = aux || []
+    v.viewParams = params || null
+    v.fileType = type
+    v.buffer = base64ToUint8Array(base64)
+    pending.timer = setTimeout(() => {
+      if (pending.reject) {
+        pending.reject(new Error('模型渲染超时'))
+        settle(index)
       }
     }, 30000)
   })
 }
 
-function onViewerLoaded(payload) {
-  if (!pendingResolve) return
-  // 等 2 帧确保渲染完成
+/** 渲染单个模型并截图（上传页/刷新单个封面使用第 0 个查看器） */
+function renderModelForCover(base64, type, aux = [], params = null) {
+  return renderOn(0, base64, type, aux, params)
+}
+
+function onViewerLoaded(index, payload) {
+  const pending = pendings[index]
+  if (!pending.resolve) return
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       let cover = null
       try {
         // 有 idle 动画时按 idle 姿态截图
-        cover = viewerRef.value?.captureCover?.() || viewerRef.value?.captureThumbnail() || null
+        cover = viewerInstances[index]?.captureCover?.() || viewerInstances[index]?.captureThumbnail() || null
       } catch (e) {
         console.warn('封面截图失败:', e)
       }
-      const resolve = pendingResolve
-      settle()
+      const resolve = pending.resolve
+      settle(index)
       resolve({
         dimensions: payload?.dimensions || { x: 0, y: 0, z: 0 },
         animationCount: payload?.animationCount || 0,
@@ -99,48 +115,67 @@ function onViewerLoaded(payload) {
   })
 }
 
-function onViewerError(err) {
-  if (!pendingReject) return
-  const reject = pendingReject
-  settle()
+function onViewerError(index, err) {
+  const pending = pendings[index]
+  if (!pending.reject) return
+  const reject = pending.reject
+  settle(index)
   reject(err instanceof Error ? err : new Error(String(err)))
 }
 
-/** 一键重建全部模型封面（后台运行，切换页面不中断） */
+/** 一键重建全部模型封面（多查看器并行，后台运行，切换页面不中断） */
 async function regenerateAll(models) {
   if (regen.running || !models?.length) return null
   cancelRequested = false
-  Object.assign(regen, { running: true, current: 0, total: models.length, success: 0, failed: 0, cancelled: false })
+  Object.assign(regen, {
+    running: true,
+    current: 0,
+    total: models.length,
+    success: 0,
+    failed: 0,
+    cancelled: false
+  })
   const covers = useCovers()
-  for (const m of models) {
-    if (cancelRequested) {
-      regen.cancelled = true
-      break
-    }
-    regen.current++
-    try {
-      const res = await window.api.models.loadFile({
-        id: String(m.id),
-        fileName: String(m.fileName),
-        fileType: String(m.fileType),
-        files: JSON.parse(JSON.stringify(m.files || []))
-      })
-      const rendered = await renderModelForCover(
-        res.dataBase64,
-        m.fileType,
-        JSON.parse(JSON.stringify(res.auxFiles || []))
-      )
-      if (rendered.cover) {
-        await window.api.models.saveImage(String(m.id), 'cover', rendered.cover)
-        covers.setCover(m.id, rendered.cover)
-        m.cover = true
+  let cursor = 0
+
+  async function worker(viewerIndex) {
+    while (true) {
+      if (cancelRequested) {
+        regen.cancelled = true
+        return
       }
-      regen.success++
-    } catch (e) {
-      regen.failed++
-      console.warn('[RegenCovers] 失败:', m.fileName, e)
+      const index = cursor++
+      if (index >= models.length) return
+      const m = models[index]
+      regen.current++
+      try {
+        const res = await window.api.models.loadFile({
+          id: String(m.id),
+          fileName: String(m.fileName),
+          fileType: String(m.fileType),
+          files: JSON.parse(JSON.stringify(m.files || []))
+        })
+        const rendered = await renderOn(
+          viewerIndex,
+          res.dataBase64,
+          m.fileType,
+          JSON.parse(JSON.stringify(res.auxFiles || []))
+        )
+        if (rendered.cover) {
+          await window.api.models.saveImage(String(m.id), 'cover', rendered.cover)
+          covers.setCover(m.id, rendered.cover)
+          m.cover = true
+        }
+        regen.success++
+      } catch (e) {
+        regen.failed++
+        console.warn('[RegenCovers] 失败:', m.fileName, e)
+      }
     }
   }
+
+  const count = Math.min(POOL_SIZE, models.length)
+  await Promise.all(Array.from({ length: count }, (_, i) => worker(i)))
   regen.running = false
   return { success: regen.success, failed: regen.failed, cancelled: regen.cancelled }
 }
@@ -148,11 +183,8 @@ async function regenerateAll(models) {
 export function useCoverRenderer() {
   return {
     mounted,
-    buffer,
-    fileType,
-    auxFiles,
-    viewParams,
-    viewerRef,
+    viewers,
+    setViewer,
     regen,
     cancelRegen,
     renderModelForCover,

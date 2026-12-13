@@ -127,6 +127,17 @@ function addBedrockCube(boneNode, cube, bonePivot, texWidth, texHeight, material
 }
 
 /**
+ * 是否为碰撞盒骨骼。
+ * Bedrock 模型包（如「最少3动作1000+模型」）常把 hitbox 骨骼连同一个大立方体一起导出，
+ * 其逐面 UV 往往直接铺满整张贴图（歌者 16x33x16 铺满 0,0~16,32；哥布林国王 38x57x37
+ * 铺满 0,0~32,32），渲染后就像一个套住整只模型的贴图盒子 —— 这是"纹理全乱"的真实原因。
+ * 碰撞盒只用于逻辑判定，不应出现在预览里（Blockbench/游戏内也由渲染控制器隐藏）。
+ */
+function isHitboxBone(name) {
+  return /hitbox|hit_box|collision/i.test(String(name || ''))
+}
+
+/**
  * 构建 Bedrock geometry 模型
  * @returns {{group: THREE.Group, bones: Map, textureSize: {width:number,height:number}, elementCount:number}}
  */
@@ -181,6 +192,7 @@ export function buildBedrockModel(json, textures) {
     )
 
     for (const cube of bone.cubes || []) {
+      if (isHitboxBone(bone.name)) continue
       elementCount += addBedrockCube(node, cube, pivot, texWidth, texHeight, material)
     }
 
@@ -232,6 +244,19 @@ export function buildJavaModel(json, textures) {
   const root = new THREE.Group()
   const elements = Array.isArray(json.elements) ? json.elements : []
   let elementCount = 0
+  // Java 模型默认 16×16 UV 空间；带 texture_size 的模型（Blockbench 里贴图尺寸改成 32/64 后导出）
+  // UV 坐标是按该尺寸书写的，仍按 16 除会整体放大两倍、采样到错误区域（如"结晶材料"）
+  const ts = Array.isArray(json.texture_size) ? json.texture_size : null
+  // 纵向堆叠的帧动画精灵表（32×160 共 5 帧、96×960 共 10 帧…）：UV 布局写在第一帧里，
+  // 必须按图片原始像素归一化才能只采到首帧；否则 UV 会一路越过帧边界采到多帧内容
+  //（技能/武器特效类 Java 模型常见，本库有 130+ 个）
+  const primaryImg = textureList.map((t) => t.texture?.image).find((img) => img && img.naturalWidth > 0) || null
+  const spriteSheet =
+    !!primaryImg &&
+    primaryImg.naturalHeight >= primaryImg.naturalWidth * 2 &&
+    primaryImg.naturalHeight % primaryImg.naturalWidth === 0
+  const uvW = spriteSheet ? primaryImg.naturalWidth : Math.max(1, toNumber(ts?.[0], 16) || 16)
+  const uvH = spriteSheet ? primaryImg.naturalHeight : Math.max(1, toNumber(ts?.[1], 16) || 16)
 
   for (const element of elements) {
     const from = toVec3(element.from)
@@ -250,7 +275,7 @@ export function buildJavaModel(json, textures) {
       rects[face] = faceData.uv.slice(0, 4)
       if (faceData.rotation) rotations[face] = faceData.rotation
     }
-    writeFaceUVs(geometry, rects, 16, 16, rotations)
+    writeFaceUVs(geometry, rects, uvW, uvH, rotations)
 
     // 每个面按 textures 映射选择贴图，缺省使用第一张
     const materials = FACE_ORDER.map((face) => materialFor(resolveFaceTexture(element.faces?.[face])))

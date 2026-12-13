@@ -370,8 +370,12 @@ function buildMeshElement(el, texList, resolution) {
       for (const vid of [vids[0], vids[i], vids[i + 1]]) {
         const p = vertices[vid]
         g.positions.push(p[0], p[1], p[2])
-        const uv = face.uv?.[vid] || [0, 0]
-        g.uvs.push(uv[0] / pw, 1 - uv[1] / ph)
+        // 个别文件会写出 [null, null] 这类空 UV（侏罗纪吉普有 4 个顶点）：
+        // 直接参与除法会得到 NaN UV，整个三角面被丢弃或错采样，这里归零处理
+        const uv = face.uv?.[vid]
+        const u = Number.isFinite(uv?.[0]) ? uv[0] : 0
+        const v = Number.isFinite(uv?.[1]) ? uv[1] : 0
+        g.uvs.push(u / pw, 1 - v / ph)
       }
     }
   }
@@ -482,12 +486,14 @@ async function prepareTextures(json) {
 
 /**
  * 计算每个贴图的「有效 UV 空间」。
- * 部分导出文件的 texture.uv_width/uv_height 与面 UV 坐标实际所在空间不一致：
- * 声明值可能偏大（Claymore 声明 128 但坐标按项目 64 空间书写）或与项目值同样能覆盖坐标
- * （untitled 声明 32 与项目 16 都覆盖坐标 16，但真实空间是 32）。
- * 判据（逐轴）：候选 {贴图声明值, 项目 resolution, 图片像素} 中，使
- * 「坐标极值 × 图片像素 ÷ 候选值」最接近非透明像素边界的胜出 —— 美术图是按真实 UV 空间绘制的。
- * 无美术像素参照（全透明贴图）时退化为「能覆盖坐标的最小候选」，都覆盖不了回落声明值。
+ * 与 Blockbench 一致（generic/free 格式 per_texture_uv_size=true，Texture.getUVWidth() 直接
+ * 返回 texture.uv_width）：优先信任文件声明的 uv_width/uv_height。
+ * 只有声明值缺失、或面 UV 明明超出声明空间（声明值不可用）时，才在
+ * {声明值, 项目 resolution, 图片像素} 里挑「能覆盖坐标的最小候选」。
+ * 旧实现按非透明像素包围盒做美术对齐推断，会被美术预留区/未绘制区域误导：
+ * 侏罗纪吉普 wrangler 声明 128、图 256px、坐标最大 127.99，美术画到 206px，
+ * 旧逻辑会误判成 64，导致 UV 整体折半平铺（纹理全乱）；
+ * 棕色蘑菇 template.png 声明 64、坐标到 40，也被误判成 32，侧/背面直接采样到透明区。
  */
 function computeEffectiveUvDims(json, texList, resolution) {
   const maxU = texList.map(() => -Infinity)
@@ -531,47 +537,29 @@ function computeEffectiveUvDims(json, texList, resolution) {
       }
     }
   }
-  /**
-   * 美术像素对齐：取使 坐标极值×(imgPx/cand) 最贴近非透明像素边界的候选。
-   * 约束：候选 c 对应的最大采样像素 (coordAbs*imgPx/c) 必须 ≥ artMax，
-   * 否则美术内容延伸到了 UV 坐标无法采样的区域 → c 偏大，剔除。
-   * 例：Zweihander 声明 uv_width=64、图 128px、坐标极值 44、artMaxX=50；
-   *   c=64 → 采样 88 ≥ 50（美术可完整采样）；c=128 → 采样 44 < 50（美术被裁）→ 剔除 c=128。
-   * 若无候选满足约束，回退到误差最小者（兼容美术未填满整图、或 artMax 检测不准的情况）。
-   */
-  const pickAxis = (declared, project, imgPx, coordAbs, artMax) => {
+  const pickAxis = (declared, project, imgPx, coordAbs) => {
     const cands = []
     for (const c of [declared, project, imgPx]) {
       if (c > 0 && !cands.includes(c)) cands.push(c)
     }
     if (!cands.length) return declared || project || 16
     if (!(coordAbs > 0)) return declared > 0 ? declared : cands[0]
-    if (artMax > 0 && imgPx > 0) {
-      // 只保留「美术可被 UV 完整采样」的候选
-      const fitted = cands.filter((c) => (coordAbs * imgPx) / c >= artMax - 1e-3)
-      const pool = fitted.length ? fitted : cands
-      let best = pool[0]
-      let bestErr = Infinity
-      for (const c of pool) {
-        const err = Math.abs((coordAbs * imgPx) / c - artMax)
-        if (err < bestErr - 1e-6) {
-          best = c
-          bestErr = err
-        }
-      }
-      return best
-    }
-    return pickByCovering(declared, project, coordAbs)
+    // 声明值能覆盖实际坐标 → 采用声明值（与 Blockbench 相同）
+    if (declared > 0 && coordAbs <= declared + 1e-4) return declared
+    // 声明值缺失或偏小（坐标越界）→ 取能覆盖坐标的最小候选；都覆盖不了取最大候选
+    const covering = cands.filter((c) => coordAbs <= c + 1e-4)
+    if (covering.length) return Math.min(...covering)
+    return Math.max(...cands)
   }
   texList.forEach((t, i) => {
     if (!t) return
     const absU = Math.max(Math.abs(minU[i] === Infinity ? 0 : minU[i]), Math.abs(maxU[i] === -Infinity ? 0 : maxU[i]))
     const absV = Math.max(Math.abs(minV[i] === Infinity ? 0 : minV[i]), Math.abs(maxV[i] === -Infinity ? 0 : maxV[i]))
-    t.uvWidth = pickAxis(t.uvWidth || 0, resolution.width, t.pxW, absU, t.artMaxX)
+    t.uvWidth = pickAxis(t.uvWidth || 0, resolution.width, t.pxW, absU)
     // 帧动画贴图按方形帧切片渲染，纵轴与整图美术像素无对应关系，保持覆盖规则
     t.uvHeight = t.sliced
       ? pickByCovering(t.uvHeight || 0, resolution.height, absV)
-      : pickAxis(t.uvHeight || 0, resolution.height, t.pxH, absV, t.artMaxY)
+      : pickAxis(t.uvHeight || 0, resolution.height, t.pxH, absV)
   })
 }
 
@@ -619,6 +607,7 @@ export async function buildBBModel(json) {
   }
   const elementMap = new Map()
   for (const el of json.elements) elementMap.set(el.uuid, el)
+  const attachedEls = new Set() // 已被 outliner 挂载的元素，用于兜底补挂
 
   /**
    * 组数据解析（兼容 bbmodel 4.x 与 5.0+，与 Blockbench Outliner.loadJSON 语义一致）：
@@ -698,6 +687,7 @@ export async function buildBBModel(json) {
   }
 
   function buildElement(el, parentPivot, parentNode) {
+    attachedEls.add(el)
     // mesh 自由网格元素（Blockbench 4.6+，此前被跳过导致整模报「无可渲染网格」）
     if (el && el.type === 'mesh') {
       if (el.visibility === false) return
@@ -733,6 +723,11 @@ export async function buildBBModel(json) {
   // outliner 缺失时兜底：所有元素平铺在根节点（Blockbench 同款回退）
   const outliner = json.outliner?.length ? json.outliner : json.elements.map((e) => e.uuid)
   for (const node of outliner) buildNode(node, [0, 0, 0], root)
+  // 部分导出器不写元素 uuid（或 outliner 为空），导致元素一个都挂不上 → 整模「无可渲染元素」不出图
+  //（如 泵动霰弹枪）：把未被 outliner 引用的元素平铺到根节点兜底
+  for (const el of json.elements) {
+    if (!attachedEls.has(el)) buildElement(el, [0, 0, 0], root)
+  }
 
   // 记录所有节点的静止姿态（动画叠加基准）
   root.traverse((o) => {

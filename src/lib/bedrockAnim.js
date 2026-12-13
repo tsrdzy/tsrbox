@@ -129,8 +129,13 @@ export class BedrockAnimator {
     let time = this.time
     const length = this.animation.length
     if (length > 0) {
-      if (this.animation.loop) time %= length
-      else if (time > length) time = length
+      if (this.animation.loop) {
+        time %= length
+      } else if (time > length) {
+        // once：播完回到第一帧（末帧往往是挥砍/倒地等极端姿态，停在末帧会像模型坏了）
+        this.time = 0
+        time = 0
+      }
     }
     this.apply(time)
   }

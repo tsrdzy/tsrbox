@@ -159,16 +159,22 @@ async function loadBBModel(ab) {
       name: a.name.split('.').pop() || a.name,
       duration: a.length
     }))
+    let idleIndex = -1
     if (bbAnims.length) {
       if (!clock) clock = new THREE.Clock()
       bbAnimator = new BbAnimator(group)
+      // 先摆好待机动画第 0 帧，再让 onModelLoaded 量包围盒/取景：
+      // 静止姿态与动画首帧差异大的模型（如阿努比斯恶灵 idle 首帧躯干上移 30 像素），
+      // 按静止姿态取景会导致动画一播就有大半个模型跑出画面
+      idleIndex = findIdleIndex(bbAnims)
+      bbAnimator.setAnimation(bbAnims[idleIndex >= 0 ? idleIndex : 0])
+      bbAnimator.apply(0)
     }
     console.log('[ModelViewer] bbmodel 解析成功, 元素:', info.elementCount, '贴图:', info.textureCount, '动画:', bbAnims.length)
     onModelLoaded(group)
     // 初始动画优先 idle（待机动画），没有则回落第一个
     if (bbAnims.length) {
-      const idle = findIdleIndex(bbAnims)
-      playAnimation(idle >= 0 ? idle : 0)
+      playAnimation(idleIndex >= 0 ? idleIndex : 0)
     }
   } catch (e) {
     loading.value = false
@@ -224,9 +230,14 @@ async function loadJSONModel(ab) {
       name: anim.name.split('.').pop() || anim.name,
       duration: anim.length,
     }))
+    let idleIndex = -1
     if (jsonAnims.length && built.bones.size) {
       if (!clock) clock = new THREE.Clock()
       jsonAnimator = new BedrockAnimator(built.bones)
+      // 同 bbmodel：先摆待机首帧再量包围盒，避免动画把模型移出取景范围
+      idleIndex = findIdleIndex(jsonAnims)
+      jsonAnimator.setAnimation(jsonAnims[idleIndex >= 0 ? idleIndex : 0])
+      jsonAnimator.apply(0)
     }
 
     console.log(
@@ -240,8 +251,7 @@ async function loadJSONModel(ab) {
     onModelLoaded(built.group)
     // 初始动画优先 idle，没有则回落第一个
     if (jsonAnims.length) {
-      const idle = findIdleIndex(jsonAnims)
-      playJsonAnimation(idle >= 0 ? idle : 0)
+      playJsonAnimation(idleIndex >= 0 ? idleIndex : 0)
     }
   } catch (e) {
     loading.value = false
@@ -662,7 +672,7 @@ const COVER_HEIGHT = 360
 const COVER_PADDING = 0.06
 const COVER_ALPHA_THRESHOLD = 8
 // 截图时的高分辨率长边：裁剪后模型会被放大，源图太小时会糊
-const COVER_CAPTURE_LONG_SIDE = 1280
+const COVER_CAPTURE_LONG_SIDE = 1024
 
 /**
  * 裁掉透明背景，并把模型按 4:3 居中铺满封面画布。
@@ -684,9 +694,11 @@ function cropCoverCanvas(source) {
   let minY = h
   let maxX = -1
   let maxY = -1
-  for (let y = 0; y < h; y++) {
+  // 大图隔行采样即可，包围盒精度对最终缩放后的封面没有影响
+  const step = Math.max(w, h) > 800 ? 2 : 1
+  for (let y = 0; y < h; y += step) {
     const row = y * w * 4
-    for (let x = 0; x < w; x++) {
+    for (let x = 0; x < w; x += step) {
       if (pixels[row + x * 4 + 3] > COVER_ALPHA_THRESHOLD) {
         if (x < minX) minX = x
         if (x > maxX) maxX = x

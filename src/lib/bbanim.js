@@ -316,8 +316,9 @@ export class BbAnimator {
     if (this.anim.loop === 'loop') {
       this.time %= this.anim.length
     } else if (this.time >= this.anim.length) {
-      this.time = this.anim.length
-      this.playing = false // once/hold：停在末帧
+      // once/hold：播完回到第一帧（末帧常是挥砍/倒地等极端姿态，停在末帧会像模型坏了）
+      this.time = 0
+      this.playing = false
     }
     this.apply(this.time)
   }

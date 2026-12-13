@@ -42,12 +42,10 @@ const { state, checkStatus, loadAll, saveSettings } = useStore()
 const ModelViewer = defineAsyncComponent(() => import('./components/ModelViewer.vue'))
 const {
   mounted: crMounted,
-  buffer: crBuffer,
-  fileType: crType,
-  auxFiles: crAux,
-  viewParams: crParams,
-  viewerRef: crViewerRef,
+  viewers: crViewers,
+  setViewer: setCrViewer,
   regen: coverRegen,
+  regenerateAll: regenerateCovers,
   onViewerLoaded: onCoverLoaded,
   onViewerError: onCoverError
 } = useCoverRenderer()
@@ -701,6 +699,30 @@ function closeBottomMenu() {
   bottomMenuVisible.value = false
 }
 
+/**
+ * 启动后自动补齐「缺失封面」的预览图。
+ * 只处理 cover=0 的模型（上传时截图失败 / 解析器修复后需要重画的），不做全量重绘；
+ * 用缺失 id 集合的哈希做一次性守卫，同一批失败项不会每次启动都重试。
+ */
+const COVER_AUTOFILL_KEY = 'tsrbox.coverAutofillHash'
+async function autofillMissingCovers() {
+  try {
+    const models = await window.api.models.list()
+    const missing = (models || []).filter((m) => !m.cover)
+    if (!missing.length) return
+    const sig = missing.map((m) => String(m.id)).sort().join(',')
+    let hash = 0
+    for (let i = 0; i < sig.length; i++) hash = (hash * 31 + sig.charCodeAt(i)) | 0
+    const key = String(hash)
+    if (localStorage.getItem(COVER_AUTOFILL_KEY) === key) return
+    // 跑完再记录守卫：中途退出应用时下次启动仍会继续补齐
+    await regenerateCovers(missing)
+    localStorage.setItem(COVER_AUTOFILL_KEY, key)
+  } catch (e) {
+    console.warn('[CoverAutofill] 跳过:', e)
+  }
+}
+
 onMounted(async () => {
   settingsStore.init()
   initLanguage()
@@ -723,6 +745,9 @@ onMounted(async () => {
   if (settingsStore.checkForUpdates) {
     setTimeout(handleUpdateCheck, 3000)
   }
+
+  // 补齐缺失封面（只跑 cover=0 的模型，等首屏渲染完再启动）
+  setTimeout(autofillMissingCovers, 2000)
 })
 
 onBeforeUnmount(() => {
@@ -1132,18 +1157,20 @@ onBeforeUnmount(() => {
       <div class="folder-drag-hint-label">{{ folderDragHint.label }}</div>
     </div>
 
-    <!-- 全局隐藏渲染器：批量上传 / 重建封面共用，常驻不随路由卸载 -->
-    <div v-if="crMounted" class="hidden-viewer">
-      <ModelViewer
-        ref="crViewerRef"
-        :buffer="crBuffer"
-        :file-type="crType"
-        :aux-files="crAux"
-        :view-params="crParams"
-        @loaded="onCoverLoaded"
-        @error="onCoverError"
-      />
-    </div>
+    <!-- 全局隐藏渲染器：批量上传 / 重建封面共用，多实例并行，常驻不随路由卸载 -->
+    <template v-if="crMounted">
+      <div v-for="(cv, i) in crViewers" :key="i" class="hidden-viewer">
+        <ModelViewer
+          :ref="(el) => setCrViewer(i, el)"
+          :buffer="cv.buffer"
+          :file-type="cv.fileType"
+          :aux-files="cv.auxFiles"
+          :view-params="cv.viewParams"
+          @loaded="(payload) => onCoverLoaded(i, payload)"
+          @error="(err) => onCoverError(i, err)"
+        />
+      </div>
+    </template>
   </div>
   </ElConfigProvider>
 </template>
